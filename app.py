@@ -86,6 +86,15 @@ def create_app(db_path: str | None = None) -> Flask:
         state = svc().cancel_switch()
         return jsonify({"ok": True, "state": state})
 
+    @app.get("/api/backfill/preview")
+    def api_backfill_preview():
+        return jsonify({"ok": True, "preview": svc().preview_backfill()})
+
+    @app.post("/api/backfill/run")
+    def api_backfill_run():
+        result = svc().run_backfill()
+        return jsonify({"ok": True, "result": result, "state": svc().snapshot()})
+
     @app.post("/api/reset")
     def api_reset():
         state = svc().reset()

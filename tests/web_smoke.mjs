@@ -161,6 +161,25 @@ check("轮次卡片显示解除原因：采样失败打断",
 check("事件流水变为 2 条（trigger+resolve）", text("events-count") === "2", text("events-count"));
 check("采样历史包含失败徽章", $("samples-tbody").textContent.includes("采样失败"), "samples tbody");
 
+// 5b) 停机补账面板：无缺口时的预演与一次公布
+$("btn-backfill-preview").click();
+await waitFor(() => $("backfill-status").textContent.includes("没有需要补记的缺口"), 5000, "backfill preview empty");
+check("预演按钮可用且无缺口时给出明确提示",
+  $("backfill-status").textContent.includes("没有需要补记的缺口"),
+  $("backfill-status").textContent);
+$("btn-backfill-run").click();
+await waitFor(() => $("backfill-runs-box").textContent.includes("无缺口"), 5000, "backfill empty run");
+check("发起补账后运行记录表出现一笔“无缺口”运行",
+  $("backfill-runs-box").textContent.includes("无缺口")
+  && $("backfill-runs-box").textContent.includes("0 / 0 / 0"),
+  $("backfill-runs-box").textContent.slice(0, 200));
+check("事件流水表渲染来源列（本流程事件均来自采样）",
+  $("events-tbody").textContent.includes("来源：采样"),
+  $("events-tbody").textContent.slice(0, 200));
+check("实时事件不显示补账徽章",
+  !$("events-tbody").textContent.includes("补账"),
+  $("events-tbody").textContent.slice(0, 200));
+
 // 6) 重置按钮（confirm 已桩为 true）
 $("btn-reset").click();
 await waitFor(() => text("stat-seq") === "第 0 分钟", 5000, "reset");

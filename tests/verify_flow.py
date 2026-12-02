@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import urllib.error
@@ -66,7 +67,8 @@ class EngineDriver:
 
     def __init__(self) -> None:
         self.tmpdir = tempfile.mkdtemp(prefix="disk-drill-check-")
-        self.svc = DrillService(os.path.join(self.tmpdir, "drill.db"))
+        self.db_path = os.path.join(self.tmpdir, "drill.db")
+        self.svc = DrillService(self.db_path)
 
     def state(self) -> dict:
         return self.svc.snapshot()
@@ -86,6 +88,24 @@ class EngineDriver:
 
     def reset(self) -> None:
         self.svc.reset()
+
+    def preview(self) -> dict:
+        return self.svc.preview_backfill()
+
+    def backfill(self) -> dict:
+        return self.svc.run_backfill()
+
+    def reopen(self) -> None:
+        """模拟进程重启：用同一个 SQLite 文件新建服务实例。"""
+        self.svc = DrillService(self.db_path)
+
+    def raw_sql(self, sql: str, args=()):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(sql, args)
+            conn.commit()
+        finally:
+            conn.close()
 
     def expect_error(self, fn):
         try:
@@ -150,6 +170,14 @@ class HttpDriver:
 
     def reset(self) -> None:
         self._request("POST", "/api/reset", {})
+
+    def preview(self) -> dict:
+        _, data = self._request("GET", "/api/backfill/preview")
+        return data["preview"]
+
+    def backfill(self) -> dict:
+        _, data = self._request("POST", "/api/backfill/run", {})
+        return data["result"]
 
     def expect_error(self, fn):
         try:
@@ -381,6 +409,220 @@ def run_boundary_scenario(driver, r: CheckRunner) -> None:
         r.check("snapshot 可 JSON 序列化", False, e)
 
 
+def run_backfill_engine_scenario(driver: EngineDriver, r: CheckRunner) -> None:
+    print("\n== 补账场景（仅 engine 直连）：停机丢流水 → 重建 → 同分钟顺序 → 中断重试 ==")
+    driver.reset()
+
+    # 造一份含四种事件来源的台账：
+    #  ep1: 采样触发(seq3) → 切换沿用(seq4, continued, 无事件) → 采样失败解除(seq5)
+    #  ep2: 采样触发(seq8) → 同分钟切换解除(seq8, switch)
+    for free in (45, 40, 35):
+        driver.sample(free=free)
+    driver.prepare()
+    driver.sample(free=30)
+    sw_continue = driver.apply(42, 2)
+    driver.sample(failed=True)
+    driver.sample(free=90)
+    driver.sample(free=40)
+    driver.sample(free=38)
+    ep2 = driver.state()["active_episode"]
+    driver.prepare()
+    sw_resolve = driver.apply(10, 1)
+
+    s = driver.state()
+    r.check("补账前置：共 2 轮 / 4 事件 / 2 切换",
+            s["counts"]["episodes"] == 2 and len(s["events"]) == 4
+            and s["counts"]["switches"] == 2, s["counts"])
+    r.check("continued 切换不产生事件（seq4 无事件）",
+            not any(e["seq"] == 4 for e in s["events"]))
+    r.check("实时事件带来源标记（sample/switch）",
+            {e["origin_type"] for e in s["events"]} == {"sample", "switch"},
+            [(e["kind"], e["origin_type"]) for e in s["events"]])
+    r.check("实时事件不是补账事件（backfilled=false）",
+            all(e["backfilled"] is False for e in s["events"]))
+
+    # 模拟停机：alert_events 整表丢失，其余四张台账完好
+    driver.raw_sql("DELETE FROM alert_events")
+    driver.reopen()  # 重启进程：init_db 迁移 + interrupted 恢复
+
+    pv = driver.preview()
+    r.check("丢流水后 preview 合格且计划补 4 条",
+            pv["eligible"] and pv["planned_count"] == 4
+            and pv["existing_events"] == 0, pv)
+    r.check("补账计划按当时原因还原（continuous_low/sample_failed/rule_switch_cleared）",
+            sorted(p["reason_code"] for p in pv["planned"])
+            == sorted(["continuous_low", "sample_failed", "continuous_low",
+                       "rule_switch_cleared"]),
+            [p["reason_code"] for p in pv["planned"]])
+    r.check("补账计划带确定性 dedup_key",
+            all(p["dedup_key"] for p in pv["planned"]))
+
+    run = driver.backfill()
+    r.check("补账一次公布 4 条",
+            run["status"] == "published" and run["inserted_count"] == 4, run)
+    s = driver.state()
+    r.check("补后事件总数恢复为 4 且全部带 backfilled 标记",
+            len(s["events"]) == 4 and s["counts"]["backfilled_events"] == 4,
+            s["counts"])
+    r.check("补账运行留痕（backfill_runs=1，状态 published）",
+            s["counts"]["backfill_runs"] == 1
+            and s["backfill"]["last_run"]["status"] == "published",
+            s["backfill"])
+
+    # 同分钟（seq8）实际发生顺序：采样 trigger 在前，切换 resolve 在后
+    seq8 = [e for e in s["events"] if e["seq"] == 8]
+    r.check("同分钟事件按实际顺序：采样触发 → 切换解除",
+            len(seq8) == 2 and seq8[0]["kind"] == "trigger"
+            and seq8[0]["origin_type"] == "sample"
+            and seq8[1]["kind"] == "resolve"
+            and seq8[1]["origin_type"] == "switch",
+            [(e["kind"], e["origin_type"]) for e in seq8])
+    r.check("切换解除事件关联到切换台账 id",
+            seq8[1]["origin_id"] == sw_resolve["id"], seq8[1])
+    r.check("切换前后状态相同的沿用切换不补事件（仍无 seq4 事件）",
+            not any(e["seq"] == 4 for e in s["events"]))
+    r.check("补账事件规则取自当时规则版本（threshold/wait 非空且为数值）",
+            all(e["threshold_gb"] and e["wait_minutes"] for e in s["events"]))
+
+    # 幂等：再补一次为空，不新增
+    run2 = driver.backfill()
+    r.check("重复补账返回 empty 且 0 新增",
+            run2["status"] == "empty" and run2["inserted_count"] == 0, run2)
+    r.check("重试后事件仍为 4 条（每条只补一次）",
+            len(driver.state()["events"]) == 4)
+
+    # 补账期间采样/换规则照常，新流水与旧流水都可查
+    sample_res = driver.sample(5)   # 规则 10/1 下 5<10，采样触发新一轮
+    driver.prepare()
+    sw3 = driver.apply(60, 1)       # 已告警 → continued，不产生新事件
+    s = driver.state()
+    r.check("补账后仍可采样、换规则（样本 9 条、切换 3 次）",
+            s["counts"]["samples"] == 9 and s["counts"]["switches"] == 3,
+            s["counts"])
+    r.check("补账后采样返回的实时 transition 正常",
+            sample_res["transition"] is not None
+            and sample_res["transition"]["kind"] == "trigger", sample_res)
+    new_events = [e for e in s["events"] if not e["backfilled"]]
+    r.check("补账后新写流水不带补账标记且与补账流水在同一快照可查",
+            len(new_events) >= 1
+            and any(e["origin_type"] == "sample" for e in new_events)
+            and sw3["outcome"] == "continued",
+            [(e["kind"], e["backfilled"], e["origin_type"]) for e in new_events])
+
+    # 部分缺口：只删一条，补账只补缺的那一条
+    driver.raw_sql(
+        "DELETE FROM alert_events WHERE kind='resolve' AND seq=? AND origin_type='switch'",
+        (sw_resolve["seq"],),
+    )
+    pv = driver.preview()
+    r.check("部分缺口 preview 只剩 1 条计划",
+            pv["eligible"] and pv["planned_count"] == 1
+            and pv["planned"][0]["dedup_key"].startswith("switch:resolve:"),
+            pv)
+    run3 = driver.backfill()
+    r.check("部分缺口只补 1 条，其余不动",
+            run3["inserted_count"] == 1 and run3["skipped_count"] == 0, run3)
+
+    # 中断恢复：造一笔停机时未完成的 running，重启后应变 interrupted 且可重试
+    driver.raw_sql("DELETE FROM alert_events WHERE backfill_run_id IS NOT NULL")
+    driver.raw_sql(
+        "INSERT INTO backfill_runs(started_at,status,planned_count) "
+        "VALUES('2026-12-02T00:00:00','running',4)"
+    )
+    driver.reopen()
+    last = driver.state()["backfill"]["last_run"]
+    r.check("重启后未完成的补账被标记为 interrupted",
+            last["status"] == "interrupted", last)
+    run4 = driver.backfill()
+    r.check("中断后可重试且一次公布全部缺口",
+            run4["status"] == "published" and run4["inserted_count"] == 4, run4)
+    r.check("中断重试后再补仍为 empty（不重复）",
+            driver.backfill()["status"] == "empty")
+
+    # 规则归属：轮次中途 continued 切换后，采样解除须按“解除当时的新规则”补记
+    driver.reset()
+    for free in (45, 40, 35):
+        driver.sample(free=free)
+    driver.prepare()
+    driver.apply(42, 2)                 # continued：ep1 沿用，规则升到 #2(42/2)
+    driver.sample(80)                   # >=42 采样解除，实时事件规则应为 #2
+    s = driver.state()
+    live_resolve = next(e for e in s["events"] if e["kind"] == "resolve")
+    r.check("实时采样解除按当时新规则（#2 42/2，recovered）",
+            live_resolve["rule_version_id"] == 2
+            and live_resolve["threshold_gb"] == 42
+            and live_resolve["reason_code"] == "recovered", live_resolve)
+    driver.raw_sql("DELETE FROM alert_events")
+    driver.reopen()
+    driver.backfill()
+    evs = driver.state()["events"]
+    bf_trigger = next(e for e in evs if e["kind"] == "trigger")
+    bf_resolve = next(e for e in evs if e["kind"] == "resolve")
+    r.check("补账触发事件按触发当时规则（#1 50/3）",
+            bf_trigger["rule_version_id"] == 1 and bf_trigger["threshold_gb"] == 50,
+            bf_trigger)
+    r.check("补账解除事件按解除当时规则（#2 42/2），与实时路径一致",
+            bf_resolve["rule_version_id"] == 2 and bf_resolve["threshold_gb"] == 42
+            and bf_resolve["wait_minutes"] == 2 and bf_resolve["reason_code"] == "recovered",
+            bf_resolve)
+
+    # 不合格数据：引用的规则版本缺失 -> 拒绝（409），preview 不合格
+    driver.raw_sql("DELETE FROM rule_versions")
+    driver.reopen()
+    pv = driver.preview()
+    r.check("规则版本缺失时 preview 不合格并给出原因",
+            pv["eligible"] is False and "规则版本" in (pv["reason"] or ""), pv)
+    err = driver.expect_error(lambda: driver.backfill())
+    r.check("引用不完整时补账被拒绝（409）", err and "409" in err, err)
+
+    # reset 清掉补账痕迹
+    driver.reset()
+    s = driver.state()
+    r.check("reset 清空补账运行与补账事件计数",
+            s["counts"]["backfill_runs"] == 0
+            and s["counts"]["backfilled_events"] == 0, s["counts"])
+    r.check("干净库 preview 不合格原因为无轮次，run 返回 empty",
+            driver.preview()["eligible"] is False
+            and driver.backfill()["status"] == "empty")
+
+
+def run_backfill_http_scenario(driver, r: CheckRunner) -> None:
+    print(f"\n== 补账场景（driver={driver.mode}，HTTP 路由级）：接口、同分钟顺序、幂等 ==")
+    driver.reset()
+    for free in (45, 40, 35):
+        driver.sample(free=free)
+    driver.prepare()
+    driver.sample(free=30)
+    driver.apply(42, 2)
+    driver.sample(failed=True)
+    driver.sample(free=90)
+    driver.sample(free=40)
+    driver.sample(free=38)
+    driver.prepare()
+    driver.apply(10, 1)
+    before = len(driver.state()["events"])
+    r.check("HTTP 前置：4 条事件", before == 4, before)
+
+    # 通过 HTTP 无法直接删表，这里验证接口契约：无缺口时 preview/run 的行为
+    pv = driver.preview()
+    r.check("GET /api/backfill/preview 返回合格且无缺口",
+            pv["eligible"] and pv["planned_count"] == 0, pv)
+    run = driver.backfill()
+    r.check("POST /api/backfill/run 无缺口时返回 empty",
+            run["status"] == "empty" and run["inserted_count"] == 0, run)
+    s = driver.state()
+    r.check("空补账也在 backfill_runs 留痕",
+            s["counts"]["backfill_runs"] == 1
+            and s["backfill"]["last_run"]["status"] == "empty")
+    r.check("快照事件包含 backfilled/origin_type 字段",
+            all("backfilled" in e and "origin_type" in e for e in s["events"]))
+    # 同分钟顺序在实时路径同样成立（seq8：采样 trigger → 切换 resolve）
+    seq8 = [e for e in s["events"] if e["seq"] == 8]
+    r.check("HTTP 快照同分钟顺序正确",
+            [(e["kind"], e["origin_type"]) for e in seq8]
+            == [("trigger", "sample"), ("resolve", "switch")], seq8)
+
+
 def run_http_assets(driver: HttpDriver, r: CheckRunner) -> None:
     print("\n== HTTP 页面与静态资源 ==")
     try:
@@ -417,10 +659,12 @@ def main() -> int:
         run_http_assets(driver, r)
         run_main_scenario(driver, r)
         run_boundary_scenario(driver, r)
+        run_backfill_http_scenario(driver, r)
     else:
         driver = EngineDriver()
         run_main_scenario(driver, r)
         run_boundary_scenario(driver, r)
+        run_backfill_engine_scenario(driver, r)
     return r.summary()
 
 

@@ -339,6 +339,29 @@ td.num, th.num { font-family: var(--mono); white-space: nowrap; }
 .muted { color: var(--text-faint); }
 .small { font-size: 12px; }
 
+/* ---------- backfill ---------- */
+.backfill-status {
+  border: 1px solid var(--line);
+  background: var(--bg-soft);
+  border-radius: 10px;
+  padding: 11px 13px;
+  font-size: 13px;
+  color: var(--text-dim);
+  margin-bottom: 12px;
+}
+.backfill-status b { color: var(--text); }
+.backfill-status.ok { border-color: rgba(56,211,159,0.4); color: #b9f2e0; background: var(--ok-soft); }
+.backfill-status.warn { border-color: rgba(255,176,32,0.45); color: #ffe3ac; background: var(--warn-soft); }
+.backfill-status.bad { border-color: rgba(255,93,115,0.5); color: #ffc6cf; background: var(--danger-soft); }
+.badge-backfill { color: #c9d6ff; background: var(--info-soft); border-color: rgba(79,124,255,0.5); }
+.backfill-runs { margin-top: 12px; }
+.backfill-runs-title { font-size: 12.5px; color: var(--text-dim); margin-bottom: 8px; }
+.badge-run-published { color: #9ff0d6; background: var(--ok-soft); border-color: rgba(56,211,159,0.35); }
+.badge-run-running { color: #ffd9a8; background: var(--warn-soft); border-color: rgba(255,176,32,0.45); }
+.badge-run-interrupted { color: #ffc6cf; background: var(--danger-soft); border-color: rgba(255,93,115,0.4); }
+.badge-run-empty { color: var(--text-dim); background: rgba(255,255,255,0.05); border-color: var(--line); }
+.badge-run-failed { color: #ffc6cf; background: var(--danger-soft); border-color: rgba(255,93,115,0.4); }
+
 /* ---------- footer / toast ---------- */
 .footer {
   margin-top: 26px;

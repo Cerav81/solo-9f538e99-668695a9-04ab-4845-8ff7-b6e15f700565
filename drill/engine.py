@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -179,7 +180,12 @@ CREATE TABLE IF NOT EXISTS alert_events (
     wait_minutes INTEGER NOT NULL,
     reason_code TEXT NOT NULL,
     reason_text TEXT NOT NULL,
-    detail TEXT NOT NULL DEFAULT ''
+    detail TEXT NOT NULL DEFAULT '',
+    origin_type TEXT NOT NULL DEFAULT 'unknown'
+        CHECK (origin_type IN ('sample','switch','unknown')),
+    origin_id INTEGER,
+    dedup_key TEXT,
+    backfill_run_id INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS rule_switches (
@@ -213,11 +219,28 @@ CREATE TABLE IF NOT EXISTS pending_switch (
     history_count INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS backfill_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    status TEXT NOT NULL CHECK (status IN ('running','published','interrupted','empty','failed')),
+    planned_count INTEGER NOT NULL DEFAULT 0,
+    inserted_count INTEGER NOT NULL DEFAULT 0,
+    skipped_count INTEGER NOT NULL DEFAULT 0,
+    planned_keys TEXT NOT NULL DEFAULT '[]',
+    fingerprint TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
 """
+
+#: 去重索引在 _migrate 中创建（老库需要先 ALTER 补列，不能放进上面的建表脚本）
+#: 当前数据库结构版本（meta.schema_version）
+SCHEMA_VERSION = "2"
 
 
 class DrillService:
@@ -245,8 +268,10 @@ class DrillService:
             conn = self._connect()
             try:
                 conn.executescript(_SCHEMA)
+                self._migrate(conn)
                 conn.execute(
-                    "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version','1')"
+                    "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)",
+                    (SCHEMA_VERSION,),
                 )
                 seeded = conn.execute(
                     "SELECT value FROM meta WHERE key='seeded'"
@@ -260,6 +285,49 @@ class DrillService:
                 conn.commit()
             finally:
                 conn.close()
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """老版本结构升级，并把上次进程停机时未完成的补账标记为 interrupted。"""
+        ver_row = conn.execute(
+            "SELECT value FROM meta WHERE key='schema_version'"
+        ).fetchone()
+        try:
+            ver = int(ver_row["value"]) if ver_row else 1
+        except (TypeError, ValueError):
+            ver = 1
+        if ver < 2:
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(alert_events)")}
+            if "origin_type" not in cols:
+                conn.execute(
+                    "ALTER TABLE alert_events ADD COLUMN origin_type TEXT NOT NULL "
+                    "DEFAULT 'unknown' CHECK (origin_type IN ('sample','switch','unknown'))"
+                )
+            if "origin_id" not in cols:
+                conn.execute("ALTER TABLE alert_events ADD COLUMN origin_id INTEGER")
+            if "dedup_key" not in cols:
+                conn.execute("ALTER TABLE alert_events ADD COLUMN dedup_key TEXT")
+            if "backfill_run_id" not in cols:
+                conn.execute(
+                    "ALTER TABLE alert_events ADD COLUMN backfill_run_id INTEGER"
+                )
+        # 新库由 _SCHEMA 直接带列；老库在上面补列。统一在这里建去重索引
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_alert_events_dedup "
+            "ON alert_events(dedup_key) WHERE dedup_key IS NOT NULL"
+        )
+        # 上次进程停机时仍停在 running 的补账：发布事务未提交（或未跑完），
+        # 一律按“中断、可重试”处理；已提交的事件由 dedup_key 保证不重复。
+        conn.execute(
+            "UPDATE backfill_runs SET status='interrupted', "
+            "note = COALESCE(NULLIF(note,''), '') || ? "
+            "WHERE status='running'",
+            ("；进程重启，自动标记为中断可重试",),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+            (SCHEMA_VERSION,),
+        )
 
     @staticmethod
     def _seed_default_rule(conn: sqlite3.Connection) -> int:
@@ -287,6 +355,7 @@ class DrillService:
                     "episodes",
                     "samples",
                     "pending_switch",
+                    "backfill_runs",
                     "rule_versions",
                     "meta",
                 ):
@@ -295,6 +364,10 @@ class DrillService:
                 self._seed_default_rule(conn)
                 conn.execute(
                     "INSERT INTO meta(key, value) VALUES('seeded', ?)", (now_iso(),)
+                )
+                conn.execute(
+                    "INSERT INTO meta(key, value) VALUES('schema_version', ?)",
+                    (SCHEMA_VERSION,),
                 )
                 conn.commit()
             finally:
@@ -330,9 +403,22 @@ class DrillService:
                 rule = self._active_rule(conn)
                 samples = self._samples(conn)
                 episodes = self._rows(conn, "SELECT * FROM episodes ORDER BY id ASC")
-                events = self._rows(conn, "SELECT * FROM alert_events ORDER BY id ASC")
+                events = self._rows(
+                    conn,
+                    """SELECT * FROM alert_events
+                       ORDER BY seq ASC,
+                                CASE origin_type
+                                    WHEN 'sample' THEN 0
+                                    WHEN 'switch' THEN 1
+                                    ELSE 2 END,
+                                COALESCE(origin_id, 0) ASC,
+                                id ASC""",
+                )
                 switches = self._rows(
                     conn, "SELECT * FROM rule_switches ORDER BY id ASC"
+                )
+                backfill_runs = self._rows(
+                    conn, "SELECT * FROM backfill_runs ORDER BY id ASC"
                 )
                 pending_row = conn.execute(
                     "SELECT * FROM pending_switch WHERE id=1"
@@ -352,6 +438,7 @@ class DrillService:
 
         for ev in events:
             ev["episode_no"] = episode_no_by_id.get(ev["episode_id"])
+            ev["backfilled"] = ev.get("backfill_run_id") is not None
         for sw in switches:
             sw["episode_no"] = episode_no_by_id.get(sw["episode_id"])
 
@@ -368,6 +455,7 @@ class DrillService:
             }
 
         ok_count = sum(1 for s in samples if s["status"] == "ok")
+        last_run = backfill_runs[-1] if backfill_runs else None
         return {
             "server_time": now_iso(),
             "clock": {
@@ -391,6 +479,13 @@ class DrillService:
             "episodes": episodes,
             "events": events,
             "switches": switches,
+            "backfill": {
+                "runs": backfill_runs,
+                "last_run": last_run,
+                "backfilled_events": sum(
+                    1 for e in events if e.get("backfill_run_id") is not None
+                ),
+            },
             "counts": {
                 "samples": len(samples),
                 "ok": ok_count,
@@ -399,7 +494,11 @@ class DrillService:
                 "active_episodes": sum(1 for e in episodes if e["status"] == "active"),
                 "triggers": sum(1 for e in events if e["kind"] == "trigger"),
                 "resolves": sum(1 for e in events if e["kind"] == "resolve"),
+                "backfilled_events": sum(
+                    1 for e in events if e.get("backfill_run_id") is not None
+                ),
                 "switches": len(switches),
+                "backfill_runs": len(backfill_runs),
             },
         }
 
@@ -470,6 +569,8 @@ class DrillService:
                                 f"{rule['wait_minutes']} 分钟"
                             ),
                             detail=f"第 {seq} 分钟采样判定满足报警条件",
+                            origin_type="sample",
+                            origin_id=sample_id,
                         )
                         transition = {
                             "kind": "trigger",
@@ -495,6 +596,8 @@ class DrillService:
                             reason_text=reason_text,
                             detail=detail,
                             rule_id=rule["id"],
+                            origin_type="sample",
+                            origin_id=sample_id,
                         )
                         transition = {
                             "kind": "resolve",
@@ -587,6 +690,10 @@ class DrillService:
         reason_code: str,
         reason_text: str,
         detail: str,
+        origin_type: str = "unknown",
+        origin_id: Optional[int] = None,
+        dedup_key: Optional[str] = None,
+        backfill_run_id: Optional[int] = None,
     ) -> dict[str, Any]:
         no_row = conn.execute("SELECT COALESCE(MAX(episode_no),0)+1 AS n FROM episodes")
         episode_no = int(no_row.fetchone()["n"])
@@ -611,8 +718,9 @@ class DrillService:
         conn.execute(
             """INSERT INTO alert_events
                (kind, seq, minute_label, at, episode_id, rule_version_id,
-                streak, threshold_gb, wait_minutes, reason_code, reason_text, detail)
-               VALUES ('trigger',?,?,?,?,?,?,?,?,?,?,?)""",
+                streak, threshold_gb, wait_minutes, reason_code, reason_text,
+                detail, origin_type, origin_id, dedup_key, backfill_run_id)
+               VALUES ('trigger',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 triggered_seq,
                 triggered_label,
@@ -625,6 +733,10 @@ class DrillService:
                 reason_code,
                 reason_text,
                 detail,
+                origin_type,
+                origin_id,
+                dedup_key,
+                backfill_run_id,
             ),
         )
         row = conn.execute("SELECT * FROM episodes WHERE id=?", (episode_id,)).fetchone()
@@ -643,6 +755,10 @@ class DrillService:
         reason_text: str,
         detail: str,
         rule_id: int,
+        origin_type: str = "unknown",
+        origin_id: Optional[int] = None,
+        dedup_key: Optional[str] = None,
+        backfill_run_id: Optional[int] = None,
     ) -> None:
         conn.execute(
             """UPDATE episodes SET status='resolved', resolved_seq=?, resolved_minute=?,
@@ -658,8 +774,9 @@ class DrillService:
         conn.execute(
             """INSERT INTO alert_events
                (kind, seq, minute_label, at, episode_id, rule_version_id,
-                streak, threshold_gb, wait_minutes, reason_code, reason_text, detail)
-               VALUES ('resolve',?,?,?,?,?,?,?,?,?,?,?)""",
+                streak, threshold_gb, wait_minutes, reason_code, reason_text,
+                detail, origin_type, origin_id, dedup_key, backfill_run_id)
+               VALUES ('resolve',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 seq,
                 label,
@@ -672,6 +789,10 @@ class DrillService:
                 reason_code,
                 reason_text,
                 detail,
+                origin_type,
+                origin_id,
+                dedup_key,
+                backfill_run_id,
             ),
         )
 
@@ -776,6 +897,39 @@ class DrillService:
                     detail: str
                     episode_id: Optional[int] = None
 
+                    # 先写切换台账（episode_id 先留空，事件落账后回填），
+                    # 这样触发/解除事件可以用切换台账 id 作为 origin_id，
+                    # 补账重建时也能把事件与这次切换精确对应。
+                    switch_cur = conn.execute(
+                        """INSERT INTO rule_switches
+                           (seq, minute_label, at, old_rule_id, new_rule_id,
+                            old_threshold_gb, old_wait_minutes,
+                            new_threshold_gb, new_wait_minutes,
+                            old_streak, new_streak, old_alert, new_alert,
+                            episode_id, outcome, outcome_text, detail)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            last_seq,
+                            last_label,
+                            at,
+                            old_rule["id"],
+                            new_rule_id,
+                            float(old_rule["threshold_gb"]),
+                            int(old_rule["wait_minutes"]),
+                            threshold,
+                            wait,
+                            old_streak,
+                            new_streak,
+                            int(old_alert),
+                            int(new_streak >= wait),
+                            None,
+                            "",
+                            "",
+                            "",
+                        ),
+                    )
+                    switch_id = int(switch_cur.lastrowid)
+
                     if episode is not None and new_streak >= wait:
                         # 切换前后都在报警：沿用当时那一轮，不记触发/解除
                         outcome = "continued"
@@ -820,6 +974,8 @@ class DrillService:
                                 f"（{last_label}）；旧规则下连续 {old_streak} 分钟、"
                                 f"未告警，新规则重算满足条件"
                             ),
+                            origin_type="switch",
+                            origin_id=switch_id,
                         )
                         episode_id = ep["id"]
                         outcome = "triggered"
@@ -850,6 +1006,8 @@ class DrillService:
                                 f"第 {episode['episode_no']} 轮解除，历史记录保留"
                             ),
                             rule_id=new_rule_id,
+                            origin_type="switch",
+                            origin_id=switch_id,
                         )
                         episode_id = episode["id"]
                         outcome = "resolved"
@@ -867,35 +1025,11 @@ class DrillService:
                             f"{new_streak} 分钟（等待 {wait}），均未达门限"
                         )
 
-                    switch_cur = conn.execute(
-                        """INSERT INTO rule_switches
-                           (seq, minute_label, at, old_rule_id, new_rule_id,
-                            old_threshold_gb, old_wait_minutes,
-                            new_threshold_gb, new_wait_minutes,
-                            old_streak, new_streak, old_alert, new_alert,
-                            episode_id, outcome, outcome_text, detail)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                        (
-                            last_seq,
-                            last_label,
-                            at,
-                            old_rule["id"],
-                            new_rule_id,
-                            float(old_rule["threshold_gb"]),
-                            int(old_rule["wait_minutes"]),
-                            threshold,
-                            wait,
-                            old_streak,
-                            new_streak,
-                            int(old_alert),
-                            int(new_streak >= wait),
-                            episode_id,
-                            outcome,
-                            outcome_text,
-                            detail,
-                        ),
+                    conn.execute(
+                        "UPDATE rule_switches SET episode_id=?, outcome=?, "
+                        "outcome_text=?, detail=? WHERE id=?",
+                        (episode_id, outcome, outcome_text, detail, switch_id),
                     )
-                    switch_id = int(switch_cur.lastrowid)
                     conn.execute("DELETE FROM pending_switch WHERE id=1")
                     switch_row = conn.execute(
                         "SELECT * FROM rule_switches WHERE id=?", (switch_id,)
@@ -905,3 +1039,447 @@ class DrillService:
                 conn.close()
             snapshot = self.snapshot()
             return switch_record, snapshot
+
+    # --------------------------------------------------------------- backfill
+    #: 补账事件的去重键前缀，保证同一缺口无论重试多少次只补一次
+    DEDUP_SAMPLE = "sample"
+    DEDUP_SWITCH = "switch"
+
+    def _backfill_tables_ready(self, conn: sqlite3.Connection) -> bool:
+        need = {
+            "samples",
+            "episodes",
+            "rule_versions",
+            "rule_switches",
+            "alert_events",
+            "backfill_runs",
+        }
+        have = {
+            r["name"]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        return need.issubset(have)
+
+    def preview_backfill(self) -> dict[str, Any]:
+        """只读预演：在不写库的前提下算出需要补记的事件清单与不可补账原因。"""
+        conn = self._connect()
+        try:
+            if not self._backfill_tables_ready(conn):
+                return {
+                    "eligible": False,
+                    "reason": "SQLite 卷缺少必要台账（采样/轮次/规则版本/切换台账），无法补账",
+                    "planned": [],
+                    "planned_count": 0,
+                    "existing_events": 0,
+                }
+            plan, reason = self._build_backfill_plan(conn)
+            return {
+                "eligible": reason is None,
+                "reason": reason,
+                "planned": plan,
+                "planned_count": len(plan),
+                "existing_events": conn.execute(
+                    "SELECT COUNT(*) AS c FROM alert_events"
+                ).fetchone()["c"],
+            }
+        finally:
+            conn.close()
+
+    def _build_backfill_plan(
+        self, conn: sqlite3.Connection
+    ) -> tuple[list[dict[str, Any]], Optional[str]]:
+        """依据轮次/切换/采样/规则台账重建“应当存在”的事件，剔除已存在的。
+
+        纯只读、确定性：同样的台账输入永远得到同样的补账计划，
+        因此中断重试不会重复（事件还带 dedup_key 唯一约束兜底）。
+        """
+        episodes = self._rows(conn, "SELECT * FROM episodes ORDER BY id ASC")
+        if not episodes:
+            return [], "没有告警轮次台账（episodes 为空），不存在需要补记的触发/解除事件"
+
+        rules = {
+            r["id"]: dict(r)
+            for r in conn.execute("SELECT * FROM rule_versions").fetchall()
+        }
+        samples = {
+            s["seq"]: dict(s)
+            for s in conn.execute("SELECT * FROM samples").fetchall()
+        }
+        switches = self._rows(conn, "SELECT * FROM rule_switches ORDER BY id ASC")
+        existing_keys = {
+            r["dedup_key"]
+            for r in conn.execute(
+                "SELECT dedup_key FROM alert_events WHERE dedup_key IS NOT NULL"
+            ).fetchall()
+        }
+        existing_pairs = {
+            (r["episode_id"], r["kind"])
+            for r in conn.execute(
+                "SELECT episode_id, kind FROM alert_events"
+            ).fetchall()
+        }
+
+        # 引用完整性：补账必须能找到当时的规则与采样
+        for ep in episodes:
+            if ep["trigger_rule_id"] not in rules:
+                return [], (
+                    f"第 {ep['episode_no']} 轮引用的规则版本 "
+                    f"#{ep['trigger_rule_id']} 已不存在，无法按当时规则补账"
+                )
+            if ep["triggered_seq"] not in samples:
+                return [], (
+                    f"第 {ep['episode_no']} 轮触发时刻（第 {ep['triggered_seq']} "
+                    "分钟）的采样记录缺失，无法补账"
+                )
+            if ep["status"] == "resolved":
+                if ep["resolved_seq"] not in samples:
+                    return [], (
+                        f"第 {ep['episode_no']} 轮解除时刻（第 {ep['resolved_seq']} "
+                        "分钟）的采样记录缺失，无法补账"
+                    )
+        # 采样型事件以“该条采样当时生效的规则”为准（轮次中途可能发生过沿用切换）
+        for seq, sm in samples.items():
+            if sm.get("rule_version_id") is not None and sm["rule_version_id"] not in rules:
+                return [], (
+                    f"第 {seq} 分钟采样引用的规则版本 "
+                    f"#{sm['rule_version_id']} 已不存在，无法按当时规则补账"
+                )
+        for sw in switches:
+            if sw["old_rule_id"] not in rules or sw["new_rule_id"] not in rules:
+                return [], (
+                    f"切换台账 #{sw['id']} 引用的规则版本缺失，无法按当时规则补账"
+                )
+
+        # 切换台账按 (轮次, 分钟) 建索引，供区分“切换导致”与“采样导致”的事件
+        switch_by_ep_seq: dict[tuple[int, int], dict[str, Any]] = {}
+        for sw in switches:
+            if sw["episode_id"] is not None:
+                switch_by_ep_seq.setdefault(
+                    (int(sw["episode_id"]), int(sw["seq"])), sw
+                )
+
+        plan: list[dict[str, Any]] = []
+
+        def add_event(item: dict[str, Any]) -> None:
+            if item["dedup_key"] in existing_keys:
+                return
+            if (item["episode_id"], item["kind"]) in existing_pairs:
+                # 该轮这种事件已有流水（哪怕是老版本无 dedup_key 的行），不重复补
+                return
+            plan.append(item)
+
+        for ep in episodes:
+            trig_rule = rules[ep["trigger_rule_id"]]
+            trig_sample = samples[ep["triggered_seq"]]
+            trig_switch = switch_by_ep_seq.get((ep["id"], ep["triggered_seq"]))
+
+            if trig_switch is not None and trig_switch["outcome"] == "triggered":
+                sw = trig_switch
+                new_rule = rules[sw["new_rule_id"]]
+                add_event(
+                    self._backfill_switch_event(
+                        kind="trigger",
+                        ep=ep,
+                        sw=sw,
+                        rule=new_rule,
+                        sample=trig_sample,
+                        streak=int(sw["new_streak"]),
+                        reason_code=REASON_TRIGGER_RULE_SWITCH,
+                        reason_text=(
+                            f"【补账】新规则 {new_rule['threshold_gb']:g} GB / 等待 "
+                            f"{new_rule['wait_minutes']} 分钟生效后，按历史重算已连续 "
+                            f"{sw['new_streak']} 分钟低于新门限"
+                        ),
+                    )
+                )
+            else:
+                # 采样触发：以触发采样当时记录的规则版本为准，缺失时回退到轮次触发规则
+                trig_sample_rule = (
+                    rules.get(trig_sample["rule_version_id"])
+                    if trig_sample.get("rule_version_id") is not None
+                    else None
+                ) or trig_rule
+                add_event(
+                    self._backfill_sample_event(
+                        kind="trigger",
+                        ep=ep,
+                        sample=trig_sample,
+                        rule=trig_sample_rule,
+                        streak=int(ep["trigger_streak"]),
+                        reason_code=REASON_TRIGGER_LOW,
+                        reason_text=(
+                            f"【补账】连续 {ep['trigger_streak']} 分钟剩余空间低于门限 "
+                            f"{trig_sample_rule['threshold_gb']:g} GB，达到等待时长 "
+                            f"{trig_sample_rule['wait_minutes']} 分钟"
+                        ),
+                    )
+                )
+
+            if ep["status"] != "resolved":
+                continue
+
+            res_switch = switch_by_ep_seq.get((ep["id"], ep["resolved_seq"]))
+            res_sample = samples[ep["resolved_seq"]]
+            if res_switch is not None and res_switch["outcome"] == "resolved":
+                sw = res_switch
+                new_rule = rules[sw["new_rule_id"]]
+                add_event(
+                    self._backfill_switch_event(
+                        kind="resolve",
+                        ep=ep,
+                        sw=sw,
+                        rule=new_rule,
+                        sample=res_sample,
+                        streak=int(sw["new_streak"]),
+                        reason_code=REASON_RESOLVE_RULE_SWITCH,
+                        reason_text=(
+                            f"【补账】新规则 {new_rule['threshold_gb']:g} GB / 等待 "
+                            f"{new_rule['wait_minutes']} 分钟生效后，重算连续 "
+                            f"{sw['new_streak']} 分钟，不再满足告警条件"
+                        ),
+                    )
+                )
+            else:
+                # 采样解除：以解除采样当时生效的规则为准（可能已不同于触发规则）
+                res_sample_rule = (
+                    rules.get(res_sample["rule_version_id"])
+                    if res_sample.get("rule_version_id") is not None
+                    else None
+                ) or trig_rule
+                reason_code, reason_text, detail = self._resolve_reason(
+                    res_sample, res_sample_rule
+                )
+                add_event(
+                    self._backfill_sample_event(
+                        kind="resolve",
+                        ep=ep,
+                        sample=res_sample,
+                        rule=res_sample_rule,
+                        streak=(
+                            int(ep["resolve_streak"])
+                            if ep["resolve_streak"] is not None
+                            else 0
+                        ),
+                        reason_code=reason_code,
+                        reason_text=f"【补账】{reason_text}",
+                        detail_override=detail,
+                    )
+                )
+
+        # 与快照一致的“实际发生顺序”：先分钟，再采样事件、后切换事件
+        plan.sort(
+            key=lambda e: (
+                e["seq"],
+                0 if e["origin_type"] == "sample" else 1,
+                e["origin_id"],
+            )
+        )
+        return plan, None
+
+    def _backfill_sample_event(
+        self,
+        *,
+        kind: str,
+        ep: dict[str, Any],
+        sample: dict[str, Any],
+        rule: dict[str, Any],
+        streak: int,
+        reason_code: str,
+        reason_text: str,
+        detail_override: Optional[str] = None,
+    ) -> dict[str, Any]:
+        detail = detail_override or (
+            f"补账重建：依据第 {sample['seq']} 分钟采样与规则版本 #{rule['id']} "
+            f"（{rule['threshold_gb']:g}GB/{rule['wait_minutes']}min）"
+        )
+        return {
+            "kind": kind,
+            "seq": int(sample["seq"]),
+            "minute_label": sample["minute_label"],
+            "at": sample["created_at"],
+            "episode_id": int(ep["id"]),
+            "rule_version_id": int(rule["id"]),
+            "streak": streak,
+            "threshold_gb": float(rule["threshold_gb"]),
+            "wait_minutes": int(rule["wait_minutes"]),
+            "reason_code": reason_code,
+            "reason_text": reason_text,
+            "detail": detail,
+            "origin_type": "sample",
+            "origin_id": int(sample["id"]),
+            "dedup_key": f"{self.DEDUP_SAMPLE}:{kind}:ep{ep['id']}:s{sample['id']}",
+        }
+
+    def _backfill_switch_event(
+        self,
+        *,
+        kind: str,
+        ep: dict[str, Any],
+        sw: dict[str, Any],
+        rule: dict[str, Any],
+        sample: dict[str, Any],
+        streak: int,
+        reason_code: str,
+        reason_text: str,
+    ) -> dict[str, Any]:
+        return {
+            "kind": kind,
+            "seq": int(sw["seq"]),
+            "minute_label": sw["minute_label"],
+            # 同一分钟内采样先于切换：事件时间锚定该分钟采样的落库时间
+            "at": sample["created_at"],
+            "episode_id": int(ep["id"]),
+            "rule_version_id": int(rule["id"]),
+            "streak": streak,
+            "threshold_gb": float(rule["threshold_gb"]),
+            "wait_minutes": int(rule["wait_minutes"]),
+            "reason_code": reason_code,
+            "reason_text": reason_text,
+            "detail": (
+                f"补账重建：依据规则切换台账 #{sw['id']}（{sw['old_threshold_gb']:g}GB/"
+                f"{sw['old_wait_minutes']}min → {sw['new_threshold_gb']:g}GB/"
+                f"{sw['new_wait_minutes']}min，结果 {sw['outcome']}）"
+            ),
+            "origin_type": "switch",
+            "origin_id": int(sw["id"]),
+            "dedup_key": f"{self.DEDUP_SWITCH}:{kind}:ep{ep['id']}:sw{sw['id']}",
+        }
+
+    def run_backfill(self) -> dict[str, Any]:
+        """发起一次补账：重建缺失事件并在单个短事务内一次公布。
+
+        并发与中断语义：
+        * 重建与发布都在服务锁内串行，采样/换规则/查询只会短暂等待，
+          接口全程可用，已有流水和新写流水照常可查；
+        * 已有 running 补账时拒绝新请求（409）；
+        * run 登记、事件插入、状态更新在同一个事务里提交，即“一次公布”：
+          进程停机则整笔回滚，重启后该 run 标记 interrupted、可重试；
+          事件带确定性 dedup_key 唯一约束，保证每条只补一次。
+        """
+        with self._lock:
+            conn = self._connect()
+            try:
+                if not self._backfill_tables_ready(conn):
+                    raise ServiceError(
+                        "SQLite 卷缺少必要台账（采样/轮次/规则版本/切换台账），无法补账",
+                        status=409,
+                    )
+                running = conn.execute(
+                    "SELECT id FROM backfill_runs WHERE status='running'"
+                ).fetchone()
+                if running is not None:
+                    raise ServiceError(
+                        "已有补账任务正在执行，请等待其公布或在重启后重试",
+                        status=409,
+                    )
+                plan, reason = self._build_backfill_plan(conn)
+                # 没有轮次属于“没有缺口”而非数据损坏：记 empty 运行并正常返回
+                if reason is not None and not reason.startswith("没有告警轮次台账"):
+                    raise ServiceError(f"当前数据不满足补账条件：{reason}", status=409)
+
+                run_cur = conn.execute(
+                    """INSERT INTO backfill_runs
+                       (started_at, status, planned_count, planned_keys, fingerprint, note)
+                       VALUES (?, 'running', ?, ?, ?, '')""",
+                    (
+                        now_iso(),
+                        len(plan),
+                        json.dumps([p["dedup_key"] for p in plan], ensure_ascii=False),
+                        self._plan_fingerprint(plan),
+                    ),
+                )
+                run_id = int(run_cur.lastrowid)
+
+                if not plan:
+                    # 台账齐全但没有缺口（含“一个轮次都还没有”的干净库）：
+                    # 记一笔 empty 运行，正常返回而不是当错误
+                    conn.execute(
+                        "UPDATE backfill_runs SET status='empty', finished_at=?, "
+                        "note=? WHERE id=?",
+                        (now_iso(), reason or "", run_id),
+                    )
+                    conn.commit()
+                    return {
+                        "run_id": run_id,
+                        "status": "empty",
+                        "inserted_count": 0,
+                        "skipped_count": 0,
+                        "planned_count": 0,
+                        "message": "台账与事件流水一致，没有需要补记的事件",
+                    }
+
+                inserted = 0
+                skipped = 0
+                for item in plan:
+                    # 发布前再校验一次：补账期间若并发写入了同类事件，跳过不补
+                    dup = conn.execute(
+                        "SELECT 1 FROM alert_events WHERE dedup_key=? "
+                        "OR (episode_id=? AND kind=?) LIMIT 1",
+                        (item["dedup_key"], item["episode_id"], item["kind"]),
+                    ).fetchone()
+                    if dup is not None:
+                        skipped += 1
+                        continue
+                    conn.execute(
+                        """INSERT INTO alert_events
+                           (kind, seq, minute_label, at, episode_id, rule_version_id,
+                            streak, threshold_gb, wait_minutes, reason_code, reason_text,
+                            detail, origin_type, origin_id, dedup_key, backfill_run_id)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            item["kind"],
+                            item["seq"],
+                            item["minute_label"],
+                            item["at"],
+                            item["episode_id"],
+                            item["rule_version_id"],
+                            item["streak"],
+                            item["threshold_gb"],
+                            item["wait_minutes"],
+                            item["reason_code"],
+                            item["reason_text"],
+                            item["detail"],
+                            item["origin_type"],
+                            item["origin_id"],
+                            item["dedup_key"],
+                            run_id,
+                        ),
+                    )
+                    inserted += 1
+
+                conn.execute(
+                    "UPDATE backfill_runs SET status='published', finished_at=?, "
+                    "inserted_count=?, skipped_count=? WHERE id=?",
+                    (now_iso(), inserted, skipped, run_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+        return {
+            "run_id": run_id,
+            "status": "published",
+            "inserted_count": inserted,
+            "skipped_count": skipped,
+            "planned_count": len(plan),
+            "message": (
+                f"补账完成：一次公布 {inserted} 条事件"
+                + (f"，{skipped} 条因补账期间已有新流水而跳过" if skipped else "")
+            ),
+        }
+
+    @staticmethod
+    def _plan_fingerprint(plan: list[dict[str, Any]]) -> str:
+        payload = [
+            {
+                "k": p["dedup_key"],
+                "kind": p["kind"],
+                "seq": p["seq"],
+                "origin": f"{p['origin_type']}:{p['origin_id']}",
+            }
+            for p in plan
+        ]
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]

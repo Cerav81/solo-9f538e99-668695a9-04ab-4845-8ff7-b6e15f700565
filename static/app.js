@@ -136,6 +136,7 @@ function render() {
   renderEpisodes(s);
   renderEvents(s);
   renderSwitches(s);
+  renderBackfill(s);
 
   $("health-dot").classList.add("ok");
   $("health-text").textContent = "服务正常";
@@ -297,9 +298,14 @@ function renderEvents(s) {
       const kindBadge = ev.kind === "trigger"
         ? `<span class="badge badge-trigger">▲ 触发</span>`
         : `<span class="badge badge-resolve">▼ 解除</span>`;
+      const backfillBadge = ev.backfilled
+        ? `<span class="badge badge-backfill" title="该事件由停机补账按当时台账重建">补账</span>`
+        : "";
+      const originLabel = ev.origin_type === "switch" ? "规则切换"
+        : ev.origin_type === "sample" ? "采样" : "历史数据";
       return `<tr title="${escapeHtml(ev.detail || ev.reason_text)}">
         <td class="num">第 ${ev.seq} 分<br><span class="muted small">${escapeHtml(ev.minute_label)}</span></td>
-        <td>${kindBadge}</td>
+        <td>${kindBadge}${backfillBadge}<div class="small muted" style="margin-top:4px">来源：${originLabel}</div></td>
         <td class="num">#${ev.episode_no ?? "—"}</td>
         <td class="num">${ev.streak}</td>
         <td class="num small rule-arrow">${fmtNum(ev.threshold_gb)}/${ev.wait_minutes}</td>
@@ -339,6 +345,65 @@ function renderSwitches(s) {
     </tr>`)
     .join("");
   scrollToBottomIfNear(document.querySelector("#switches-tbody").closest(".table-scroll"));
+}
+
+/* ---------------------------------------------------------------- backfill */
+
+const backfillUi = { preview: null };
+
+const RUN_STATUS_TEXT = {
+  running: "进行中（一次公布）",
+  published: "已公布",
+  interrupted: "中途停机 · 可重试",
+  empty: "无缺口",
+  failed: "失败",
+};
+
+function renderBackfill(s) {
+  const box = $("backfill-status");
+  const runsBox = $("backfill-runs-box");
+  const pv = backfillUi.preview;
+
+  if (pv) {
+    if (!pv.eligible) {
+      const noEpisode = (pv.reason || "").includes("没有告警轮次台账");
+      box.className = noEpisode ? "backfill-status ok" : "backfill-status bad";
+      box.innerHTML = noEpisode
+        ? `当前还没有告警轮次，<b>不存在需要补记的触发/解除事件</b>。`
+        : `当前 SQLite 卷不满足补账条件：<b>${escapeHtml(pv.reason || "台账不完整")}</b>`;
+    } else if (pv.planned_count === 0) {
+      box.className = "backfill-status ok";
+      box.innerHTML = `台账与事件流水一致：现有事件 <b>${pv.existing_events}</b> 条，<b>没有需要补记的缺口</b>。`;
+    } else {
+      box.className = "backfill-status warn";
+      box.innerHTML = `预演结果：可一次补记 <b>${pv.planned_count}</b> 条缺失事件（现有流水 ${pv.existing_events} 条不受影响）。`;
+    }
+  } else {
+    box.className = "backfill-status";
+    box.textContent = `当前事件流水 ${s.events.length} 条，其中补账重建 ${s.counts.backfilled_events || 0} 条。点「预演」查看是否存在缺口。`;
+  }
+
+  const runs = s.backfill?.runs || [];
+  if (!runs.length) {
+    runsBox.innerHTML = `<div class="small muted" style="margin-top:10px">尚无补账运行记录。</div>`;
+    return;
+  }
+  runsBox.innerHTML = `
+    <div class="backfill-runs-title">补账运行记录（${runs.length}）</div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>#</th><th>状态</th><th>计划/补入/跳过</th><th>开始</th><th>完成</th></tr></thead>
+        <tbody>
+          ${runs.map((rn) => `<tr>
+            <td class="num">${rn.id}</td>
+            <td><span class="badge badge-run-${escapeHtml(rn.status)}">${RUN_STATUS_TEXT[rn.status] || escapeHtml(rn.status)}</span></td>
+            <td class="num">${rn.planned_count} / ${rn.inserted_count} / ${rn.skipped_count}</td>
+            <td class="small muted">${escapeHtml(rn.started_at)}</td>
+            <td class="small muted">${escapeHtml(rn.finished_at || "—")}</td>
+          </tr>`).join("")}
+        </tbody>
+      </table>
+    </div>`;
 }
 
 /* ---------------------------------------------------------------- actions */
@@ -523,9 +588,58 @@ function bindReset() {
   });
 }
 
+function bindBackfill() {
+  $("btn-backfill-preview").addEventListener("click", async () => {
+    const btn = $("btn-backfill-preview");
+    setBusy(btn, true);
+    try {
+      const data = await api("/api/backfill/preview");
+      backfillUi.preview = data.preview;
+      renderBackfill(state.data);
+      const pv = data.preview;
+      if (!pv.eligible) toast(`无法补账：${pv.reason}`, "error");
+      else if (pv.planned_count === 0) toast("台账与流水一致，没有需要补记的事件", "");
+      else toast(`预演完成：可补记 ${pv.planned_count} 条缺失事件（尚未写库）`, "");
+    } catch (err) {
+      toast(`预演失败：${err.message}`, "error");
+    } finally {
+      setBusy(btn, false);
+    }
+  });
+
+  $("btn-backfill-run").addEventListener("click", async () => {
+    const btn = $("btn-backfill-run");
+    const ok = window.confirm(
+      "确定发起补账吗？\n\n仅处理采样、告警轮次、规则版本、规则切换台账都还在的 SQLite 卷；\n缺失事件按当时规则与原因重建，一次公布，每条只补一次，已有流水不受影响。"
+    );
+    if (!ok) return;
+    setBusy(btn, true);
+    try {
+      const data = await api("/api/backfill/run", { method: "POST", body: "{}" });
+      state.data = data.state;
+      backfillUi.preview = null;
+      render();
+      const result = data.result;
+      if (result.status === "empty") toast(result.message, "");
+      else toast(result.message, "success");
+    } catch (err) {
+      toast(`补账失败：${err.message}`, "error");
+      // 失败后刷新预演状态，便于看到不合格原因
+      try {
+        const pv = await api("/api/backfill/preview");
+        backfillUi.preview = pv.preview;
+        renderBackfill(state.data);
+      } catch (_) { /* 忽略预演刷新失败 */ }
+    } finally {
+      setBusy(btn, false);
+    }
+  });
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   bindSampleForm();
   bindRulePanel();
   bindReset();
+  bindBackfill();
   loadState();
 });

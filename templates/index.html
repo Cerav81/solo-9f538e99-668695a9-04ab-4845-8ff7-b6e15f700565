@@ -147,6 +147,25 @@
         </div>
       </section>
 
+      <section class="panel" id="panel-backfill">
+        <div class="panel-head">
+          <h2>③ 停机补账</h2>
+          <span class="tag">只补缺失的触发/解除流水</span>
+        </div>
+        <p class="hint">
+          演练中途停机重启后，若采样、告警轮次、规则版本与规则切换台账仍在 SQLite 卷中、
+          仅触发/解除事件流水丢失，可在此发起补账：按<b>当时的规则与原因</b>重建缺失事件，
+          同一分钟内按“先采样、后切换”的实际顺序排列；切换前后告警状态相同的切换不补事件。
+          补回的旧流水<b>一次公布</b>，中途再停机可重试，每条事件只补一次。
+        </p>
+        <div class="backfill-status" id="backfill-status">正在读取补账预演…</div>
+        <div class="rule-actions">
+          <button class="btn btn-secondary" id="btn-backfill-preview" type="button">🔍 预演可补事件（不写库）</button>
+          <button class="btn btn-primary" id="btn-backfill-run" type="button">🧾 发起补账并一次公布</button>
+        </div>
+        <div id="backfill-runs-box" class="backfill-runs"></div>
+      </section>
+
       <section class="panel">
         <div class="panel-head"><h2>🧭 推荐演练路径</h2></div>
         <ol class="script-list">
@@ -184,7 +203,7 @@
         </div>
         <div id="episodes-box" class="episodes-box"></div>
         <details class="ledger-details" open>
-          <summary>触发 / 解除事件流水（<span id="events-count">0</span> 条，仅状态变化时追加）</summary>
+          <summary>触发 / 解除事件流水（<span id="events-count">0</span> 条，仅状态变化时追加；含补账重建与来源标记）</summary>
           <div class="table-wrap table-scroll short">
             <table>
               <thead>

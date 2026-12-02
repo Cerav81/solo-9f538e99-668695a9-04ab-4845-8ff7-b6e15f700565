@@ -20,6 +20,22 @@
      只在切换台账里记 `continued` 并给该轮的跨切换计数 +1；
    - 只有告警状态发生变化才追加 `alert_events`（trigger / resolve）并开轮或关轮；
    - 所有样本、轮次、事件、切换记录**只追加不删除**；「重置演练数据」是唯一清空入口。
+6. **停机补账**（应对「重启后采样/轮次/规则版本/切换台账都在，仅触发/解除流水丢失」）：
+   - 网页「③ 停机补账」可先**预演（只读不写库）**再**发起补账**；
+   - 只处理四张台账（`samples` / `episodes` / `rule_versions` / `rule_switches`）
+     都完整、引用一致的 SQLite 卷；缺规则版本或缺采样时预演不合格、补账返回 409；
+   - 缺失事件按**当时的规则与原因**重建：采样型事件锚定该条采样记录的规则版本，
+     切换型事件锚定切换台账的新规则版本；原因码与实时路径一致
+     （`continuous_low` / `recovered` / `sample_failed` / `rule_switch_recompute` /
+     `rule_switch_cleared`）；
+   - 同一分钟内按**实际发生顺序**排列：先采样事件、后同分钟的切换事件
+     （事件带 `origin_type=sample|switch` 与 `origin_id`，快照据此排序）；
+   - 某次切换前后告警状态相同（`continued` / `no_change`）→ **不为该切换补事件**；
+   - 补回的旧流水在**单个事务里一次公布**；进程停机则整笔回滚，重启后该次运行标记
+     `interrupted`、可重试；每条事件带确定性 `dedup_key`（部分唯一索引）+
+     `(轮次, 事件类型)` 双重去重，**每条只补一次**；
+   - 补账在服务锁内串行、接口全程可用：补账期间仍可采样、换规则，已有流水与新写流水
+     照常可查；并发新写入的同类事件会被跳过（计入 `skipped_count`）。
 
 ## 目录结构
 
@@ -35,8 +51,8 @@
 │   ├── styles.css
 │   └── app.js               # 原生 JS，无构建、无外部 CDN
 ├── tests/
-│   ├── verify_flow.py       # 59+63 项场景核对（--engine 直连服务层 / --http 打真实服务）
-│   └── web_smoke.mjs        # jsdom 模拟真实点击的网页冒烟（30 项）
+│   ├── verify_flow.py       # 90+69 项场景核对（--engine 直连服务层 / --http 打真实服务，含补账）
+│   └── web_smoke.mjs        # jsdom 模拟真实点击的网页冒烟（34 项，含补账面板）
 ├── Dockerfile
 ├── docker-compose.yml
 ├── requirements.txt
@@ -110,6 +126,8 @@ gunicorn -w 1 --threads 4 -b 0.0.0.0:8000 app:app
 | POST | `/api/rule-switch/prepare` | 读取历史并进入暂停会话（可带草稿，默认取当前规则） |
 | POST | `/api/rule-switch/apply` | 新规则生效并重算对账。body：`{"threshold_gb": 42, "wait_minutes": 2}`；无 pending 时返回 409 |
 | POST | `/api/rule-switch/cancel` | 取消暂停会话，规则不变 |
+| GET | `/api/backfill/preview` | 补账预演（只读）：是否合格、不合格原因、计划补记的事件清单 |
+| POST | `/api/backfill/run` | 发起补账并一次公布；无缺口返回 `empty`，台账不完整或已有运行中补账返回 409 |
 | POST | `/api/reset` | 清空全部数据并恢复默认规则 `50/3` |
 
 ### 命令行快速试一次
@@ -140,30 +158,48 @@ python3 tests/verify_flow.py --http http://127.0.0.1:8000
 JSDOM_PATH=/path/to/jsdom/lib/api.js BASE_URL=http://127.0.0.1:8000 node tests/web_smoke.mjs
 ```
 
-本次在交付环境中的实测结果（沙箱无 Docker，故用与 Dockerfile 相同的 gunicorn
+本次在交付环境中的实测结果（沙箱无 Docker 守护进程，故用与 Dockerfile 相同的 gunicorn
 命令在本机 Python 3.11 + Flask 3.1.3 上起服务实测；镜像目标为 python:3.12-slim）：
 
-- `verify_flow.py --engine`：**59/59 通过**，覆盖主场景（含切换中追加采样、
-  沿用同一轮、失败中断、切换致解除、取消、409/参数校验）与边界场景（等于门限、
-  未告警时失败打断、回升解除、JSON 可序列化）。
+- `verify_flow.py --engine`：**90/90 通过**，在原有主场景/边界场景之外，新增补账专项
+  28 项：停机丢流水后预演与一次公布、同分钟「采样触发→切换解除」顺序、`continued`
+  切换不补事件、按当时规则与原因还原（含轮次中途切换后采样解除的规则归属）、
+  幂等重试、部分缺口、中断重启标记 `interrupted` 后重试、引用不完整拒绝（409）、reset 清理。
 - `verify_flow.py --http http://127.0.0.1:8011`（真实 gunicorn + HTTP + 页面/静态资源）：
-  **63/63 通过**。
+  **69/69 通过**，含补账 HTTP 路由契约与同分钟顺序。
 - `web_smoke.mjs`（jsdom 加载真实 `index.html`/`app.js` 并模拟点击、填表、提交）：
-  **30/30 通过**，完整走了一遍推荐脚本，且无前端脚本错误。
+  **34/34 通过**，含补账面板预演/发起/运行记录与事件来源、补账徽章渲染，无前端脚本错误。
+- 额外人工/脚本实测（未计入上面数字）：
+  - 真实 HTTP 全链路「删 `alert_events` → 植入 running → 杀进程重启 → 预演 →
+    网页同款 API 补账 → 重试幂等」，验证中断恢复与一次公布；
+  - 4 线程并发（采样 / 换规则 / 反复补账 / 高频只读）无异常、无重复事件、最终收敛为
+    `empty`；
+  - 手工构造 v1 结构旧库，验证 `schema_version 1→2` 自动迁移（补列 + 去重索引）。
 - `docker-compose.yml` 已用 YAML 解析校验；`requirements.txt` 在干净虚拟环境可安装
   （Flask、gunicorn）；Python/JS 文件均通过编译/语法检查。
 
 ## 设计说明与已知边界
 
+- **补账为什么不重放全部历史**：补账以轮次台账 `episodes` 为锚，用 `rule_switches`
+  区分每个 trigger/resolve 来自采样还是切换，再从 `samples` / `rule_versions` 取当时的
+  规则与原因。这样只补 `alert_events` 一张流水，绝不重写采样、轮次、规则版本与切换台账，
+  也不会改动任何已存在的事件。重建计划是确定性纯函数（同样台账 → 同样 `dedup_key`），
+  配合部分唯一索引 `idx_alert_events_dedup` 与 `(轮次, 类型)` 双重去重实现「每条只补一次」。
+- **补账与在线写操作的并发**：重建与发布都在服务锁内串行，发布是单个短事务；
+  接口全程可用，补账期间采样/换规则只会短暂等待。若补账期间并发产生了同类事件，
+  发布前会再校验一次并跳过（`skipped_count`），不会重复。
 - **失败采样对已活跃告警的影响**：本演练把告警状态定义为「连续低余量计数 ≥ 等待时长」
   的派生状态，失败会把计数打断为 0，因此已活跃的轮次会在失败当分钟解除，
   解除原因记为 `sample_failed`。若希望「已触发的告警保持到空间恢复才解除、
   失败只打断触发前计时」，只需调整 `drill/engine.py` 中 `add_sample` 的状态对账，
   页面与台账结构已支持两种策略。
 - 演练时钟是**手动推进**的虚拟分钟，不与真实时间挂钩；所有 `at` 字段是操作发生的
-  真实墙钟时间，`minute_label` 是演练模拟时刻。
+  真实墙钟时间，`minute_label` 是演练模拟时刻。补账事件的 `at` 锚定对应采样的落库时间，
+  同分钟切换事件排在采样事件之后。
 - 单盘是固定样例（`data-disk-01`，总量 200 GB），不提供多盘管理。
-- 沙箱环境内没有 `docker`/`dockerd`，因此**镜像未在本沙箱实际 build、compose 未实际
-  up**；上述运行实测等价覆盖了容器内的启动命令与全部路由/前端流程。请在装有
-  Docker Engine + Compose v2 的机器上执行 `docker compose up --build` 做最终确认。
+- 沙箱环境内没有 `docker`/`dockerd` 守护进程，因此**镜像未在本沙箱实际 build、
+  compose 未实际 up**；上述运行实测使用与容器内完全相同的 gunicorn 启动命令，
+  等价覆盖了容器入口与全部路由/前端流程。请在装有 Docker Engine + Compose v2 的机器上
+  执行 `docker compose up --build` 做最终确认；数据卷 `disk-alert-drill-data` 中的旧库
+  会在首次启动时自动从 schema v1 迁移到 v2，不影响存量数据。
 - 前端为原生 JS + 内联样式资源，无 CDN/外网依赖，容器内离线可用（构建期 pip 除外）。
