@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%92%BD%3C/text%3E%3C/svg%3E">
+  <title>磁盘余量告警演练台</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark" aria-hidden="true">💽</div>
+    <div class="brand-text">
+      <h1>磁盘余量告警演练台</h1>
+      <p>Flask + Docker Compose · 单盘样例 · 每点一次采样推进一分钟 · 门限与等待时长可调</p>
+    </div>
+  </div>
+  <div class="top-actions">
+    <span id="health-dot" class="health"><i class="dot"></i><span id="health-text">连接中…</span></span>
+    <button id="btn-reset" class="btn btn-ghost" type="button">重置演练数据</button>
+  </div>
+</header>
+
+<main class="layout">
+  <section class="cards" aria-label="演练状态">
+    <div class="card stat">
+      <div class="stat-label">演练进度</div>
+      <div class="stat-value" id="stat-seq">第 0 分钟</div>
+      <div class="stat-sub" id="stat-clock">起点 2026-12-01 09:00</div>
+    </div>
+    <div class="card stat">
+      <div class="stat-label">演练磁盘（只用一块）</div>
+      <div class="stat-value">/data · 200 GB</div>
+      <div class="stat-sub">disk id：data-disk-01</div>
+    </div>
+    <div class="card stat">
+      <div class="stat-label">当前生效规则</div>
+      <div class="stat-value" id="stat-rule">—</div>
+      <div class="stat-sub" id="stat-rule-sub">—</div>
+    </div>
+    <div class="card stat" id="card-streak">
+      <div class="stat-label">连续低于当前门限</div>
+      <div class="stat-value"><span id="stat-streak">0</span><span class="stat-unit">/ <span id="stat-wait">3</span> 分钟</span></div>
+      <div class="progress" aria-hidden="true"><div id="streak-bar" class="progress-bar"></div></div>
+      <div class="stat-sub" id="stat-streak-sub">尚无采样</div>
+    </div>
+    <div class="card stat alert-card" id="card-alert">
+      <div class="stat-label">告警状态</div>
+      <div class="stat-value" id="stat-alert">正常</div>
+      <div class="stat-sub" id="stat-episode">暂无告警轮次</div>
+    </div>
+    <div class="card stat" id="card-pending">
+      <div class="stat-label">换规则会话</div>
+      <div class="stat-value" id="stat-pending">未开始</div>
+      <div class="stat-sub" id="stat-pending-sub">采样按当前规则执行</div>
+    </div>
+  </section>
+
+  <div class="grid-2">
+    <div class="col">
+      <section class="panel" id="panel-sample">
+        <div class="panel-head">
+          <h2>① 采样操作</h2>
+          <span class="tag">每点一次 = 推进 1 分钟</span>
+        </div>
+        <form id="sample-form" class="sample-form" autocomplete="off">
+          <div class="mode-switch" role="radiogroup" aria-label="采样类型">
+            <label class="mode-option">
+              <input type="radio" name="mode" value="ok" checked>
+              <span class="mode-pill">正常采样 · 填写剩余空间</span>
+            </label>
+            <label class="mode-option">
+              <input type="radio" name="mode" value="failed">
+              <span class="mode-pill mode-fail">模拟采样失败（打断计时）</span>
+            </label>
+          </div>
+
+          <div class="field-row" id="free-field-row">
+            <label for="free-gb">剩余空间（GB，须低于门限才算低余量）</label>
+            <div class="input-line">
+              <input id="free-gb" name="free_gb" type="number" step="0.1" min="0" max="1000000" value="30" inputmode="decimal" required>
+              <span class="input-suffix">GB</span>
+            </div>
+            <div class="quick-chips">
+              <button type="button" class="chip" id="chip-below">填：低于门限 5 GB</button>
+              <button type="button" class="chip" id="chip-near">填：等于门限（边界）</button>
+              <button type="button" class="chip" id="chip-above">填：高于门限 20 GB</button>
+            </div>
+          </div>
+
+          <div class="field-row">
+            <label for="sample-note">备注（可选，随样本保存）</label>
+            <input id="sample-note" type="text" maxlength="200" placeholder="例如：巡检采样 / 模拟 Agent 超时">
+          </div>
+
+          <button type="submit" class="btn btn-primary btn-large" id="btn-sample">
+            <span class="btn-icon">▶</span> 采样一次（推进 1 分钟）
+          </button>
+        </form>
+        <div id="last-action" class="last-action" aria-live="polite">还没有采样。点击按钮后，演练时钟从 09:00 推进到 09:01。</div>
+      </section>
+
+      <section class="panel" id="panel-rule">
+        <div class="panel-head">
+          <h2>② 更换规则</h2>
+          <span class="tag">门限与等待时长可调</span>
+        </div>
+
+        <div id="rule-normal">
+          <div class="rule-current" id="rule-current-box"></div>
+          <p class="hint">
+            流程：先 <b>读取历史样本并暂停换规则</b> → 在暂停态调整新门限 / 等待时长 →
+            <b>新规则生效</b>。暂停期间页面仍可继续采样，且这些新采样<b>照常按旧规则判断、更新告警</b>；
+            生效时用全部历史样本按新门限重算“当前已连续低于新门限几分钟”，算到生效前最后一次采样。
+          </p>
+          <button class="btn btn-secondary" id="btn-prepare" type="button">📖 读取历史样本并暂停换规则</button>
+        </div>
+
+        <div id="rule-pending" hidden>
+          <div class="pending-banner">
+            <div class="pending-title">⏸ 换规则会话已暂停（历史已读取）</div>
+            <div>已读取 <b id="pending-count">0</b> 条历史样本，最后一条为第 <b id="pending-seq">0</b> 分钟（<span id="pending-label">—</span>）。</div>
+            <div class="pending-warn">暂停不等于停采样：现在追加的样本仍按 <b id="pending-old-rule">旧规则</b> 判定；点“生效”时会一并纳入重算。</div>
+          </div>
+          <div class="rule-form">
+            <div class="field-row">
+              <label for="new-threshold">新门限：剩余空间低于该值（GB）才计入连续</label>
+              <div class="input-line">
+                <input id="new-threshold" type="number" step="0.1" min="0.1" max="1000000" inputmode="decimal">
+                <span class="input-suffix">GB</span>
+              </div>
+            </div>
+            <div class="field-row">
+              <label for="new-wait">等待时长：连续低于门限多少分钟才报警（1–1440 整数）</label>
+              <div class="input-line">
+                <input id="new-wait" type="number" step="1" min="1" max="1440" inputmode="numeric">
+                <span class="input-suffix">分钟</span>
+              </div>
+            </div>
+            <div class="rule-actions">
+              <button class="btn btn-primary" id="btn-apply" type="button">✅ 新规则生效，重算历史并对账告警轮次</button>
+              <button class="btn btn-ghost" id="btn-cancel" type="button">取消换规则</button>
+            </div>
+            <p class="hint" id="apply-hint"></p>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><h2>🧭 推荐演练路径</h2></div>
+        <ol class="script-list">
+          <li>默认规则 <code>门限 50 GB / 等待 3 分钟</code>：依次填 <code>45 → 40 → 35</code> 采样，第 3 分钟应触发<b>第 1 轮</b>告警。</li>
+          <li>点「读取历史并暂停换规则」，设新规则 <code>42 GB / 2 分钟</code>；<b>先不要生效</b>，切回正常采样填 <code>30</code> 采一次（第 4 分钟，旧规则下告警持续）。</li>
+          <li>再点「新规则生效」：历史按 42 GB 重算为连续 3 分钟 ≥ 2 → 切换前后都告警，<b>沿用第 1 轮</b>，事件流水不新增触发/解除，切换记录显示“延续同一轮”。</li>
+          <li>把采样类型切到「模拟采样失败」采一次：连续计时打断归零，<b>第 1 轮解除</b>，事件流水追加解除（原因：采样失败打断）。</li>
+          <li>恢复正常采样，填 <code>40 → 38</code>（均低于 42）：连续满 2 分钟触发<b>第 2 轮</b>；可再换一次规则，观察“切换即解除 / 切换后新触发”两种对账结果。</li>
+        </ol>
+      </section>
+    </div>
+
+    <div class="col">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>采样历史</h2>
+          <span class="tag" id="samples-count-tag">0 条</span>
+        </div>
+        <div class="table-wrap table-scroll">
+          <table>
+            <thead>
+              <tr><th>分钟</th><th>模拟时刻</th><th>结果</th><th>剩余 GB</th><th>当时门限</th><th>当时判定</th></tr>
+            </thead>
+            <tbody id="samples-tbody">
+              <tr><td colspan="6" class="empty">暂无样本</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>告警轮次</h2>
+          <span class="tag">同一轮跨规则切换可延续</span>
+        </div>
+        <div id="episodes-box" class="episodes-box"></div>
+        <details class="ledger-details" open>
+          <summary>触发 / 解除事件流水（<span id="events-count">0</span> 条，仅状态变化时追加）</summary>
+          <div class="table-wrap table-scroll short">
+            <table>
+              <thead>
+                <tr><th>分钟 / 时刻</th><th>事件</th><th>轮次</th><th>连续</th><th>规则</th><th>原因</th></tr>
+              </thead>
+              <tbody id="events-tbody">
+                <tr><td colspan="6" class="empty">暂无事件</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </details>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>规则切换对账记录</h2>
+          <span class="tag" id="switches-count-tag">0 次</span>
+        </div>
+        <div class="table-wrap table-scroll">
+          <table>
+            <thead>
+              <tr><th>算到哪次采样</th><th>旧规则 → 新规则</th><th>旧连续 → 新连续</th><th>对账结果</th></tr>
+            </thead>
+            <tbody id="switches-tbody">
+              <tr><td colspan="4" class="empty">尚未切换规则</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <footer class="footer">
+    <span>数据持久化于容器卷 <code>/data/drill.db</code>（SQLite，重启不丢）</span>
+    <span>启动：<code>docker compose up --build</code> 后访问 http://localhost:8000</span>
+  </footer>
+</main>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

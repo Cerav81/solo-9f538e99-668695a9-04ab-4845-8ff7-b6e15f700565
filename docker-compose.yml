@@ -1,0 +1,16 @@
+services:
+  disk-alert-drill:
+    build: .
+    image: disk-alert-drill:latest
+    container_name: disk-alert-drill
+    ports:
+      - "8000:8000"
+    environment:
+      DRILL_DB: /data/drill.db
+    volumes:
+      - drill-data:/data
+    restart: unless-stopped
+
+volumes:
+  drill-data:
+    name: disk-alert-drill-data
